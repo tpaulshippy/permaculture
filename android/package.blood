@@ -1,0 +1,35 @@
+/// `permaculture_android`: fused Systole host for Permaculture on Android.
+/// One blocking @export run (like the bgpu_android spike) driving
+/// systole.advance + systole_view.Painter from an ANativeActivity C host.
+Package {
+    name: "permaculture_android"
+    src: "src"
+    entry: "permaculture_android.lib"
+    caps: [.Fs, .Clock, .Env, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "permaculture", caps: [.Stdio] }
+        Dep { name: "systole", caps: [.Stdio] }
+        Dep { name: "systole_type" }
+        Dep { name: "systole_view", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Stdio, .Scheduler] }
+        Dep { name: "bgpu", allow_ffi: true, caps: [.Env] }
+        Dep { name: "bgpu_core", allow_ffi: true, caps: [.Env] }
+        Dep { name: "bgpu_types", allow_ffi: true, caps: [.Env] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "permaculture_android_run",
+            "permaculture_host_window", "permaculture_host_width", "permaculture_host_height",
+            "permaculture_host_resumed", "permaculture_host_destroyed", "permaculture_host_sleep_ms",
+            "permaculture_host_release_pending_window",
+            "permaculture_host_files_dir", "permaculture_host_log_msg",
+            "permaculture_host_touch_count", "permaculture_host_touch_kind",
+            "permaculture_host_touch_x_bits", "permaculture_host_touch_y_bits",
+            "permaculture_host_touch_scroll_bits", "permaculture_host_touch_pop",
+        ]
+        common: Link {
+            c_sources: ["src/host.c"]
+            c_flags: ["-std=c23"]
+            libs: ["android", "log", "m", "dl"]
+        }
+    }
+}
