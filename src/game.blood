@@ -1,0 +1,340 @@
+/// Permaculture: a Sonoran desert-garden strategy game in Systole.
+/// A faithful port of the Godot original: seeded 20x20 terrain (generated into
+/// scenes/main.json by tools/gen_scene.py), placement rules per hex, a monthly
+/// turn sim (money / water / manhours), Q13 Next gating and Q14 advisory
+/// warnings. The only deliberate divergence is the noise source (value-noise
+/// fBm instead of Godot FastNoiseLite); all formulas downstream are unchanged.
+namespace permaculture
+
+/// One terrain cell. The scene generator fills height/moisture/slope; the game
+/// fills structure/plant/planted_at as the player builds.
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields)
+pub struct Tile {
+    cell: u64
+    col: u64
+    row: u64
+    height: f64
+    moisture: f64
+    slope: f64
+    structure: str = ""
+    plant: str = ""
+    planted_at: i64 = -1
+}
+
+/// A ghost mesquite hint. Planting on its cell deletes it.
+@derive(Copy, std.Json, systole.Part) @std.Json(deny_unknown_fields)
+pub struct Hint { cell: u64 }
+
+/// All sim state, on the single `match` entity, plus the HUD strings the
+/// interface binds to and the camera rig numbers.
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields)
+pub struct Sim {
+    money: f64
+    mh: f64
+    water: f64
+    month_index: u64
+    selected: str
+    houses: u64
+    wells: u64
+    ditches: u64
+    plants: u64
+    can_next: bool
+    rain: Vec<f64>
+    yaw: f64
+    pitch: f64
+    dist: f64
+    seen_money: f64
+    seen_water: f64
+    seen_mh: f64
+    prev_x: f64
+    prev_y: f64
+    down_x: f64
+    down_y: f64
+    month_str: str = ""
+    money_str: str = ""
+    water_str: str = ""
+    mh_str: str = ""
+    gate_str: str = ""
+    status_str: str = ""
+    summary_str: str = ""
+    warning_str: str = ""
+    tool_str: str = ""
+}
+
+/// The components this game adds to the built-in ones.
+@derive(std.Json, systole.Part) @std.Json(deny_unknown_fields)
+pub struct Parts {
+    @std.Json(omit_empty) sim: Option<Sim> = .None
+    @std.Json(omit_empty) tile: Option<Tile> = .None
+    @std.Json(omit_empty) hint: Option<Hint> = .None
+}
+
+const WIDTH: u64 = 1280
+const HEIGHT: u64 = 720
+const DEG: f64 = 0.017453292519943295
+
+/// Whole-number text (money, manhours and gallons are displayed rounded).
+fn fmt0(v: f64) -> str {
+    let n: i64 = std.f64.round(v).to_i64()
+    "${n}"
+}
+
+/// One-decimal text for rainfall.
+fn fmt1(v: f64) -> str {
+    let t: i64 = std.f64.round(v * 10.0).to_i64()
+    let w: i64 = t / 10
+    let f: i64 = t % 10
+    if f < 0 { "${w}.${0 - f}" } else { "${w}.${f}" }
+}
+
+fn month_name(i: u64) -> str {
+    match i % 12 {
+        0 => "Jan", 1 => "Feb", 2 => "Mar", 3 => "Apr", 4 => "May", 5 => "Jun",
+        6 => "Jul", 7 => "Aug", 8 => "Sep", 9 => "Oct", 10 => "Nov", _ => "Dec",
+    }
+}
+
+fn wind_dir(i: u64) -> str {
+    match i % 8 {
+        0 => "N", 1 => "NE", 2 => "E", 3 => "SE", 4 => "S", 5 => "SW", 6 => "W", _ => "NW",
+    }
+}
+
+fn build_cost(item: str) -> f64 {
+    match item { "house" => 4000.0, "well_l1" => 2500.0, "ditch_berm" => 400.0, _ => 40.0 }
+}
+
+fn build_mh(item: str) -> f64 {
+    match item { "house" => 40.0, "well_l1" => 24.0, "ditch_berm" => 12.0, _ => 2.0 }
+}
+
+fn tool_desc(item: str) -> str {
+    match item {
+        "house" => "Tool: house (1) - $4000, 40 mh. Needs gentle dry ground.",
+        "well_l1" => "Tool: well_l1 (2) - $2500, 24 mh. Needs a moist low spot.",
+        "ditch_berm" => "Tool: ditch_berm (3) - $400, 12 mh. Mid-slope, off the wash core.",
+        _ => "Tool: mesquite (4) - $40, 2 mh. Anywhere free. Pays $12/mo from month 12.",
+    }
+}
+
+/// Why an item cannot go on this tile, or .None when it can. Placement is
+/// never blocked by affordability (balances may go negative), as in the
+/// Godot original.
+fn refusal(item: str, t: Tile) -> Option<str> {
+    if item == "mesquite" {
+        if t.plant != "" { return .Some("plant slot already occupied") }
+        return .None
+    }
+    if t.structure != "" { return .Some("structure slot already occupied") }
+    if item == "house" && (t.slope > 0.9 || t.moisture > 0.75) {
+        return .Some("house needs slope <= 0.90 and moisture <= 0.75")
+    }
+    if item == "well_l1" && t.moisture < 0.45 {
+        return .Some("well needs moisture >= 0.45")
+    }
+    if item == "ditch_berm" && (t.slope < 0.15 || t.slope > 1.2 || t.moisture > 0.6) {
+        return .Some("ditch needs slope 0.15..1.20 and moisture <= 0.60")
+    }
+    .None
+}
+
+fn spawn_at(mut w: systole.World<Parts>, mut cmd: systole.Commands, prefab: str, at: systole.Vec3) {
+    match try w.spawn(prefab, .Some(at)) {
+        .Ok(_) => {}
+        .Err(why) => cmd.log(why.message),
+    }
+}
+
+/// Spawn the visible marker(s) for a placed item at a tile's raw height.
+fn spawn_marker(mut w: systole.World<Parts>, mut cmd: systole.Commands, item: str, t: Tile) {
+    let base = systole.vec3(((t.col.to_f64() - 9.5) * 2.0), t.height, ((t.row.to_f64() - 9.5) * 2.0))
+    if item == "house" {
+        spawn_at(mut w, mut cmd, "house_wall", base.add(systole.vec3(0.0, 0.45, 0.0)))
+        spawn_at(mut w, mut cmd, "house_roof", base.add(systole.vec3(0.0, 1.02, 0.0)))
+    } else if item == "well_l1" {
+        spawn_at(mut w, mut cmd, "well", base.add(systole.vec3(0.0, 0.45, 0.0)))
+        spawn_at(mut w, mut cmd, "well_water", base.add(systole.vec3(0.0, 0.92, 0.0)))
+    } else if item == "ditch_berm" {
+        spawn_at(mut w, mut cmd, "ditch", base.add(systole.vec3(0.0, 0.14, 0.0)))
+    } else {
+        spawn_at(mut w, mut cmd, "trunk", base.add(systole.vec3(0.0, 0.55, 0.0)))
+        spawn_at(mut w, mut cmd, "canopy", base.add(systole.vec3(0.0, 1.35, 0.0)))
+    }
+}
+
+/// Recompute every derived HUD string and the live warning banner.
+fn refresh(mut s: Sim) {
+    let mi = s.month_index
+    let mon = month_name(mi)
+    let rain_mm: f64 = s.rain[mi % 12]
+    let wind_speed: u64 = 6 + (mi * 5 + 3) % 14
+    s.month_str = "Month ${mi + 1} (${mon}) | ${mon} rainfall ${fmt1(rain_mm)} mm | Wind ${wind_dir(mi)} ${wind_speed} km/h (display only)"
+    s.money_str = "Money $$${fmt0(s.money)}"
+    let water_pct: f64 = std.f64.clamp(s.water / 100.0, 0.0, 100.0)
+    s.water_str = "Water table ${fmt0(water_pct)}% (${fmt0(s.water)} gal)"
+    s.mh_str = "Manhours ${fmt0(s.mh)} mh"
+    s.can_next = s.houses > 0 && s.wells > 0 && s.plants > 0
+    let htxt = if s.houses > 0 { "OK" } else { "missing" }
+    let wtxt = if s.wells > 0 { "OK" } else { "missing" }
+    let ptxt = if s.plants > 0 { "OK" } else { "missing" }
+    let gate = if s.can_next { "UNLOCKED" } else { "LOCKED" }
+    s.gate_str = "Q13 [house ${htxt}, well ${wtxt}, plant ${ptxt}] -> Next ${gate}"
+    s.tool_str = tool_desc(s.selected.clone())
+    // Live warnings (Q14: advisory only, there is no game over).
+    let parts: Vec<str> = []
+    if s.money < 0.0 { parts.push("Money negative ($$${fmt0(s.money)})") }
+    if s.mh < 0.0 { parts.push("Manhours negative (${fmt0(s.mh)} mh)") }
+    let pump_cap: f64 = 2500.0 * s.wells.to_f64()
+    let demand: f64 = 250.0 * s.plants.to_f64()
+    let deliverable: f64 = if pump_cap < s.water { pump_cap } else { s.water }
+    if demand > deliverable { parts.push("Irrigation shortfall ${fmt0(demand - deliverable)} gal") }
+    if s.water <= 0.0 { parts.push("Water table depleted") }
+    if parts.len() == 0 { s.warning_str = "" }
+    else { s.warning_str = "WARNING: ${std.text.join(parts, "; ")} - no game over (Q14)" }
+}
+
+/// Advance one month. Processes the current month, then increments the month
+/// index; the summary line describes the month just processed.
+fn advance_month(mut w: systole.World<Parts>, mut s: Sim) {
+    let mi = s.month_index
+    let avg: f64 = 0.0
+    for i in 0..12 { avg += s.rain[i] }
+    avg = avg / 12.0
+    let rain_mm: f64 = s.rain[mi % 12]
+    let mature: u64 = 0
+    for i in 0..w.entities.len() {
+        if w.entities[i].game.tile is .Some(t) && t.plant != "" {
+            if mi.to_i64() - t.planted_at + 1 >= 12 { mature += 1 }
+        }
+    }
+    let upkeep_usd: f64 = 80.0 * s.houses.to_f64() + 15.0 * s.wells.to_f64()
+    let upkeep_mh: f64 = 8.0 * s.houses.to_f64() + 4.0 * s.wells.to_f64() + 2.0 * s.ditches.to_f64() + 1.0 * s.plants.to_f64()
+    let yield_usd: f64 = 12.0 * mature.to_f64()
+    let rain_gal: f64 = rain_mm * (1000.0 / avg)
+    let capture_pct: f64 = 0.05 + 0.12 * s.ditches.to_f64()
+    if capture_pct > 0.60 { capture_pct = 0.60 }
+    let capture: f64 = capture_pct * rain_gal
+    let pump_cap: f64 = 2500.0 * s.wells.to_f64()
+    let demand: f64 = 250.0 * s.plants.to_f64()
+    let delivered: f64 = pump_cap
+    if demand < delivered { delivered = demand }
+    if s.water + capture < delivered { delivered = s.water + capture }
+    if delivered < 0.0 { delivered = 0.0 }
+    s.money += yield_usd - upkeep_usd
+    s.mh += 160.0 * s.houses.to_f64() - upkeep_mh
+    s.water = std.f64.round(std.f64.clamp(s.water + capture - delivered, 0.0, 10000.0))
+    s.month_index = mi + 1
+    s.summary_str = "Month ${mi + 1}: rain ${fmt1(rain_mm)} mm, upkeep $$${fmt0(upkeep_usd)}, pump +${fmt0(delivered)} / use -${fmt0(demand)} gal."
+}
+
+/// Try to place the selected item on the tile under a pixel. Returns the
+/// (possibly updated) sim; the tile entity and markers change in the world.
+fn place_at_pixel(mut w: systole.World<Parts>, mut cmd: systole.Commands, mut s: Sim, x: f64, y: f64) {
+    match try w.sight(WIDTH, HEIGHT) {
+        .Ok(sign) => {
+            if w.pick(sign, x, y, "tile") is .Some(i) {
+                let .Some(found) = w.entities[i].game.tile else { return }
+                let t = found.clone()
+                let item = s.selected.clone()
+                match refusal(item.clone(), t.clone()) {
+                    .Some(why) => {
+                        s.status_str = "Cannot place '${item}' at (${t.col}, ${t.row}): ${why}."
+                    }
+                    .None => {
+                        s.money -= build_cost(item.clone())
+                        s.mh -= build_mh(item.clone())
+                        if item == "mesquite" {
+                            systole.change(mut w.entities[i].game.tile) { tl => { tl.plant = "mesquite"; tl.planted_at = s.month_index.to_i64() } }
+                            s.plants += 1
+                            cmd.delete("hint-${t.cell}")
+                        } else {
+                            systole.change(mut w.entities[i].game.tile) { tl => tl.structure = item.clone() }
+                            if item == "house" { s.houses += 1 }
+                            else if item == "well_l1" { s.wells += 1 }
+                            else { s.ditches += 1 }
+                        }
+                        spawn_marker(mut w, mut cmd, item.clone(), t.clone())
+                        s.status_str = "Placed '${item}' at (${t.col}, ${t.row})."
+                    }
+                }
+            } else {
+                s.status_str = "That click missed the garden. Aim at a tile."
+            }
+        }
+        .Err(_) => {}
+    }
+}
+
+pub fn tick(mut w: systole.World<Parts>, input: systole.Input, mut cmd: systole.Commands) {
+    let m = w.only("sim")
+    let .Some(cur) = w.entities[m].game.sim else { return }
+    let s = cur.clone()
+
+    // The HUD sliders are bound meters, not controls: if one was dragged,
+    // its write landed before this tick - restore the sim's own values.
+    if std.f64.abs(s.money - s.seen_money) > 0.01 { s.money = s.seen_money }
+    if std.f64.abs(s.water - s.seen_water) > 0.01 { s.water = s.seen_water }
+    if std.f64.abs(s.mh - s.seen_mh) > 0.01 { s.mh = s.seen_mh }
+
+    // Tool selection: keys 1-4 or HUD buttons.
+    if input.was_pressed("tool1") || input.did("tool-house") { s.selected = "house" }
+    if input.was_pressed("tool2") || input.did("tool-well") { s.selected = "well_l1" }
+    if input.was_pressed("tool3") || input.did("tool-ditch") { s.selected = "ditch_berm" }
+    if input.was_pressed("tool4") || input.did("tool-mesquite") { s.selected = "mesquite" }
+
+    // Camera: arrow keys orbit/pitch, E/Q zoom, drag orbits, wheel zooms.
+    if input.is_held("orb_l") { s.yaw += 0.9 }
+    if input.is_held("orb_r") { s.yaw -= 0.9 }
+    if input.is_held("pitch_up") { s.pitch = std.f64.clamp(s.pitch + 0.6, 12.0, 82.0) }
+    if input.is_held("pitch_dn") { s.pitch = std.f64.clamp(s.pitch - 0.6, 12.0, 82.0) }
+    if input.is_held("zoom_in") { s.dist = std.f64.clamp(s.dist - 0.7, 12.0, 120.0) }
+    if input.is_held("zoom_out") { s.dist = std.f64.clamp(s.dist + 0.7, 12.0, 120.0) }
+    if input.pointer.scroll != 0.0 && !input.on_ui {
+        s.dist = std.f64.clamp(s.dist - input.pointer.scroll * 3.0, 12.0, 120.0)
+    }
+    if input.pointer.down && !input.on_ui {
+        let dx: f64 = input.pointer.x - s.prev_x
+        let dy: f64 = input.pointer.y - s.prev_y
+        s.yaw -= dx * 0.35
+        s.pitch = std.f64.clamp(s.pitch + dy * 0.25, 12.0, 82.0)
+    }
+    s.prev_x = input.pointer.x
+    s.prev_y = input.pointer.y
+
+    // Placement: a press+release < 6 px (same spot) clicks the terrain;
+    // a longer drag orbits instead.
+    if input.pointer.pressed && !input.on_ui {
+        s.down_x = input.pointer.x
+        s.down_y = input.pointer.y
+    }
+    if input.pointer.released && !input.on_ui && s.down_x >= 0.0 {
+        let dx: f64 = input.pointer.x - s.down_x
+        let dy: f64 = input.pointer.y - s.down_y
+        if dx * dx + dy * dy < 36.0 {
+            place_at_pixel(mut w, mut cmd, mut s, input.pointer.x, input.pointer.y)
+        }
+        s.down_x = -100.0
+    }
+
+    // Next turn: N key or HUD button, gated by Q13.
+    if input.was_pressed("next_turn") || input.did("next") {
+        refresh(mut s)
+        if s.can_next { advance_month(mut w, mut s) }
+        else { s.status_str = "Next is locked: ${s.gate_str.clone()}" }
+    }
+
+    refresh(mut s)
+    s.seen_money = s.money
+    s.seen_water = s.water
+    s.seen_mh = s.mh
+    w.entities[m].game.sim = .Some(s.clone())
+
+    // Apply the camera rig: orbit parent yaws, camera child rides pitch/dist.
+    if w.index_of("orbit") is .Some(oi) { w.entities[oi].set_rot(systole.vec3(0.0, s.yaw, 0.0)) }
+    if w.index_of("camera") is .Some(ci) {
+        let pr: f64 = s.pitch * DEG
+        w.entities[ci].set_pos(systole.vec3(0.0, std.f64.sin(pr) * s.dist, std.f64.cos(pr) * s.dist))
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } { systole.run<Parts>(tick) }

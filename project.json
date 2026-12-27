@@ -1,0 +1,20 @@
+{
+  "title": "Permaculture — Sonoran garden (Systole)",
+  "width": 1280,
+  "height": 720,
+  "scene": "scenes/main.json",
+  "theme": "graphite",
+  "actions": {
+    "tool1": ["1"],
+    "tool2": ["2"],
+    "tool3": ["3"],
+    "tool4": ["4"],
+    "next_turn": ["n"],
+    "orb_l": ["left", "a"],
+    "orb_r": ["right", "d"],
+    "pitch_up": ["up"],
+    "pitch_dn": ["down"],
+    "zoom_in": ["e"],
+    "zoom_out": ["q"]
+  }
+}
