@@ -69,8 +69,6 @@ pub struct Parts {
     @std.Json(omit_empty) hint: Option<Hint> = .None
 }
 
-const WIDTH: u64 = 1280
-const HEIGHT: u64 = 720
 const DEG: f64 = 0.017453292519943295
 
 /// Whole-number text (money, manhours and gallons are displayed rounded).
@@ -230,7 +228,7 @@ fn advance_month(mut w: systole.World<Parts>, mut s: Sim) {
 /// Try to place the selected item on the tile under a pixel. Returns the
 /// (possibly updated) sim; the tile entity and markers change in the world.
 fn place_at_pixel(mut w: systole.World<Parts>, mut cmd: systole.Commands, mut s: Sim, x: f64, y: f64) {
-    match try w.sight(WIDTH, HEIGHT) {
+    match try w.sight_now() {
         .Ok(sign) => {
             if w.pick(sign, x, y, "tile") is .Some(i) {
                 let .Some(found) = w.entities[i].game.tile else { return }

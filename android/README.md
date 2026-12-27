@@ -210,6 +210,21 @@ bgpu `stop()` paths above).
 - Final-run logcat: extraction of both game files, clean startup
   checkpoints, no traps/errors after `world loaded` (earlier failed
   iterations' rc=-2/-3/trap lines remain in the shared log buffer).
+- Portrait fill (2026-12-27): the loop now advances/draws at an
+  effective project size grown from the surface (fixed width 1280 in
+  portrait, fixed height 720 in landscape — `eff_size` in
+  src/lib.blood), so the picture covers the whole portrait screen
+  instead of letterboxing; the anchored HUD keeps its geometry.
+  Verified: portrait idle fills the frame, tap (540,1100) placed
+  house at (10, 6) with the usual charges, HUD button tap switched
+  tools, rotate to landscape kept state and re-anchored (minor
+  side-bar artifact in the transition screenshot). Picking uses the
+  engine's new `World.sight_now()` (fork tag v0.2.0-android.1) —
+  the game's hardcoded 1280×720 sight missed every tap in portrait.
+  Also fixed in passing: a recreated activity in the same process
+  inherited `g_destroyed=1` and its render thread exited instantly
+  (black window) — atomics now reset in `ANativeActivity_onCreate`,
+  and the activity is `singleTask`.
 
 ## Known limitations / unverified
 
@@ -223,8 +238,8 @@ bgpu `stop()` paths above).
 - Surface recreation after HOME/loss is coded (spike-proven path +
   painter recreation on format change) but only the simple
   create→paint→recreate-on-window-change paths were exercised here;
-  rotation to a different size was not tested (resize code mirrors
-  the spike).
+  rotation was exercised once (no crash, state kept, minor transient
+  side bars in the capture).
 - Non-sRGB surface format (deviation 3): colors render unconverted.
 - `save` Outside op always refuses; remember/recall work against
   `<files_dir>/saves` but the game currently calls neither.

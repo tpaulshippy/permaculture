@@ -513,6 +513,14 @@ __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActi
     (void)savedStateSize;
     LOGI("ANativeActivity_onCreate");
 
+    // A recreated activity in the same process must not inherit the
+    // previous instance's terminal flags: the Blood loop polls
+    // g_destroyed and would exit rc=0 before the first window arrives.
+    atomic_store(&g_destroyed, 0);
+    atomic_store(&g_resumed, 0);
+    atomic_store(&g_window, 0);
+    atomic_store(&g_pending_release, 0);
+
     g_files_dir = activity != NULL ? activity->internalDataPath : NULL;
     if (g_files_dir != NULL) LOGI("internalDataPath=%s", g_files_dir);
 

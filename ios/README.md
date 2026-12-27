@@ -287,6 +287,11 @@ render thread right after the export returns).
   window is clicked manually. No touch (single or pinch) proof exists
   for this iOS build yet — the ring/semantics are a direct port of the
   emulator-verified Android host.
+- **Portrait fill (2026-12-27):** same `eff_size` dynamic project
+  size as android/ (fixed width 1280 in portrait, height 720 in
+  landscape; picking via the fork's new `World.sight_now()`).
+  Rebuilt + relaunched in the simulator: idle portrait fills the
+  screen with HUD anchored as usual (`screenshots/portrait.png`).
 
 ## Known limitations / unverified
 

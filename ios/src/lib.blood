@@ -349,6 +349,21 @@ priv fn frame_paint(mut app: App, mut painter: systole_view.Painter, s: systole.
 const TICK_NS: u64 = 1000000000 / 60
 const MOST_DUE: u64 = 4
 
+/// Effective project size for a surface: the 1280x720 base grows in
+/// whichever dimension the surface grants (fixed width 1280 in
+/// portrait, fixed height 720 in landscape), so the picture fills
+/// the surface instead of letterboxing and the anchored HUD (left/top
+/// panel, bottom toolbar/nextbar) keeps its landscape geometry.
+priv fn eff_size(surf_w: u32, surf_h: u32, fb_w: u64, fb_h: u64) -> (u64, u64) {
+    if surf_w == 0 || surf_h == 0 { return (fb_w, fb_h) }
+    let aspect = surf_w.to_f64() / surf_h.to_f64()
+    if aspect >= 1280.0 / 720.0 {
+        (std.num.max(1u64, std.f64.round(720.0 * aspect).to_u64()), 720)
+    } else {
+        (1280, std.num.max(1u64, std.f64.round(1280.0 / aspect).to_u64()))
+    }
+}
+
 /// Waits for the first view, parses the project, loads the scene, then
 /// loops: view gone/changed -> destroy surface, release the pending
 /// layer, re-attach (recreating the painter if the format changed);
@@ -438,6 +453,8 @@ priv fn run_impl() -> i32 needs { bgpu.Gpu, std.Log, IosHost, std.sys.Fs, std.sy
     let last_view = IosHost.view_ptr()
     let last_width = std.num.max(IosHost.width(), 1)
     let last_height = std.num.max(IosHost.height(), 1)
+    let eff_w = proj_w
+    let eff_h = proj_h
     let game_log: Vec<systole.LogLine> = []
     let cache: Option<systole.Scenery> = .None
     let cache_tick: u64 = 0
@@ -518,6 +535,12 @@ priv fn run_impl() -> i32 needs { bgpu.Gpu, std.Log, IosHost, std.sys.Fs, std.sy
                 last_height = cur_height
             }
         }
+        let (want_w, want_h) = eff_size(last_width, last_height, proj_w, proj_h)
+        if want_w != eff_w || want_h != eff_h {
+            eff_w = want_w
+            eff_h = want_h
+            cache = .None
+        }
         if IosHost.resumed() == 0 {
             watched = std.sys.Clock.now()
             IosHost.sleep_ms(16)
@@ -526,13 +549,13 @@ priv fn run_impl() -> i32 needs { bgpu.Gpu, std.Log, IosHost, std.sys.Fs, std.sy
 
         // Drain the touch queue before ticks, converting surface pixels
         // to project pixels with the same fit math as the CLI viewer.
-        let (left, top, fit_w, fit_h) = systole_view.fit(proj_w.to_f64(), proj_h.to_f64(), last_width.to_f64(), last_height.to_f64())
+        let (left, top, fit_w, fit_h) = systole_view.fit(eff_w.to_f64(), eff_h.to_f64(), last_width.to_f64(), last_height.to_f64())
         while IosHost.touch_count() > 0 {
             let kind = IosHost.touch_kind()
             let sx = std.f32.from_bits(IosHost.touch_x_bits()).to_f64()
             let sy = std.f32.from_bits(IosHost.touch_y_bits()).to_f64()
-            let px = (sx - left) * proj_w.to_f64() / fit_w
-            let py = (sy - top) * proj_h.to_f64() / fit_h
+            let px = (sx - left) * eff_w.to_f64() / fit_w
+            let py = (sy - top) * eff_h.to_f64() / fit_h
             if kind == 0 {
                 world.point(px, py, true, false, false, 0.0)
                 last_px = px
@@ -546,7 +569,7 @@ priv fn run_impl() -> i32 needs { bgpu.Gpu, std.Log, IosHost, std.sys.Fs, std.sy
                 last_px = px
                 last_py = py
             } else if kind == 3 {
-                let scroll_px = std.f32.from_bits(IosHost.touch_scroll_bits()).to_f64() * proj_w.to_f64() / fit_w
+                let scroll_px = std.f32.from_bits(IosHost.touch_scroll_bits()).to_f64() * eff_w.to_f64() / fit_w
                 world.point(last_px, last_py, false, false, false, scroll_px)
             }
             let _popped = IosHost.touch_pop()
@@ -562,7 +585,7 @@ priv fn run_impl() -> i32 needs { bgpu.Gpu, std.Log, IosHost, std.sys.Fs, std.sy
         if due > 0 && trouble == "" {
             provide { systole.Outside.Ios } {
                 for _i in 0..due {
-                    match try systole.advance(mut world, mut game_log, proj_w, proj_h, permaculture.tick) {
+                    match try systole.advance(mut world, mut game_log, eff_w, eff_h, permaculture.tick) {
                         .Ok(_) => {}
                         .Err(why) => {
                             trouble = why.message.clone()
@@ -580,10 +603,10 @@ priv fn run_impl() -> i32 needs { bgpu.Gpu, std.Log, IosHost, std.sys.Fs, std.sy
         let scene_now: Option<systole.Scenery> = cache.clone()
         let fresh = false
         if trouble != "" {
-            scene_now = .Some(systole.message_picture(trouble.clone(), proj_w, proj_h))
+            scene_now = .Some(systole.message_picture(trouble.clone(), eff_w, eff_h))
             fresh = true
         } else if cache is .None || cache_tick != world.tick {
-            match try world.scenery(proj_w, proj_h, painter.known(), { _w, _d => () }) {
+            match try world.scenery(eff_w, eff_h, painter.known(), { _w, _d => () }) {
                 .Ok(s) => {
                     cache = .Some(s.clone())
                     cache_tick = world.tick
@@ -593,7 +616,7 @@ priv fn run_impl() -> i32 needs { bgpu.Gpu, std.Log, IosHost, std.sys.Fs, std.sy
                 .Err(why) => {
                     trouble = why.message.clone()
                     log_it("scenery refused: ${why.message.clone()}")
-                    scene_now = .Some(systole.message_picture(trouble.clone(), proj_w, proj_h))
+                    scene_now = .Some(systole.message_picture(trouble.clone(), eff_w, eff_h))
                     fresh = true
                 }
             }

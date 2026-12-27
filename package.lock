@@ -2,28 +2,28 @@ Lock {
   deps: [
     LockedDep {
       name: "bbox3d"
-      url: "https://github.com/gensprite-org/systole.git"
+      url: "https://github.com/tpaulshippy/systole.git"
       version: "0.1.0"
-      commit: "469e875f4171db0bfb0f5f346b6cc6e7be2927c1"
+      commit: "8727c0eb8aa08d50e67469faf251557aacb31047"
       hash: "blake3:a187f05c8c356836ac684fac4848fb4cd349e385d623496b4407f80335241c97"
       path: "systole/pkg/bbox3d"
     }
     LockedDep {
       name: "systole"
-      url: "https://github.com/gensprite-org/systole.git"
+      url: "https://github.com/tpaulshippy/systole.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.2.0"
-      commit: "469e875f4171db0bfb0f5f346b6cc6e7be2927c1"
-      hash: "blake3:9a57120ef78a175952bff3c352d8516440336780eab573d9ed59f3885c7fa97e"
+      ref: "refs/tags/v0.2.0-android.1"
+      commit: "8727c0eb8aa08d50e67469faf251557aacb31047"
+      hash: "blake3:c20e61560ae3cb6dc5a39880ba0d98b522f06e303cd0dcc41000c9448c1bf085"
       path: "systole/pkg/systole"
       deps: ["systole_box"]
       caps: [.Stdio]
     }
     LockedDep {
       name: "systole_box"
-      url: "https://github.com/gensprite-org/systole.git"
+      url: "https://github.com/tpaulshippy/systole.git"
       version: "0.1.0"
-      commit: "469e875f4171db0bfb0f5f346b6cc6e7be2927c1"
+      commit: "8727c0eb8aa08d50e67469faf251557aacb31047"
       hash: "blake3:e6557feaf8adf6bcce418faba562703a3aea9641bd8498c8c0113f1dd845d2e8"
       path: "systole/pkg/box"
       deps: ["bbox3d"]
