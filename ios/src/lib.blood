@@ -1,0 +1,675 @@
+/// `permaculture_ios`: fused Systole iOS host for Permaculture.
+///
+/// Adapted from the proven bgpu_android spike / permaculture_android
+/// (single blocking @export, C/ObjC host publishing atomics) plus the
+/// bgpu_ios triangle spike (Metal/UiKit instance, BGPUView host) and the
+/// Systole CLI viewer paint block (pkg/cli/viewer.blood) and the
+/// serve.blood Running asset semantics. The game's own
+/// `permaculture.main` (Stdio) is never called; `permaculture.tick` is
+/// driven directly through `systole.advance` with the `Outside.Ios`
+/// layer below. Touch events arrive over an ObjC ring
+/// (down/move/up/pinch) and become `World.point` calls in project pixels;
+/// the game's HUD buttons duplicate keys 1-4/N via `input.did`, so touch
+/// alone can play it. No keys in v1.
+namespace permaculture_ios
+
+/// The ObjC host's published view state + touch ring (host.m atomics).
+/// `view_ptr()` is the retained `UIView*` (its CAMetalLayer backing layer
+/// is what bgpu's Metal surface uses). `game_dir()`/`saves_dir()` return
+/// C strings from host globals strdup'd at launch (process lifetime).
+pub extern service IosHost {
+    priv fn view_ptr() -> u64 = "permaculture_host_view"
+    priv fn width() -> u32 = "permaculture_host_width"
+    priv fn height() -> u32 = "permaculture_host_height"
+    priv fn resumed() -> u32 = "permaculture_host_resumed"
+    priv fn destroyed() -> u32 = "permaculture_host_destroyed"
+    priv fn sleep_ms(ms: u32) -> u32 = "permaculture_host_sleep_ms"
+    priv fn release_pending_layer() -> u32 = "permaculture_host_release_pending_layer"
+    priv fn game_dir() -> std.ffi.CStr = "permaculture_host_game_dir"
+    priv fn saves_dir() -> std.ffi.CStr = "permaculture_host_saves_dir"
+    priv fn log_msg(msg: std.ffi.CStr) -> u32 = "permaculture_host_log_msg"
+    priv fn touch_count() -> u32 = "permaculture_host_touch_count"
+    priv fn touch_kind() -> u32 = "permaculture_host_touch_kind"
+    priv fn touch_x_bits() -> u32 = "permaculture_host_touch_x_bits"
+    priv fn touch_y_bits() -> u32 = "permaculture_host_touch_y_bits"
+    priv fn touch_scroll_bits() -> u32 = "permaculture_host_touch_scroll_bits"
+    priv fn touch_pop() -> u32 = "permaculture_host_touch_pop"
+}
+
+priv fn log_it(msg: str) needs { IosHost, std.mem.Arena } {
+    let cs = std.ffi.CStr.from_str(msg) ?? c""
+    let _sent = IosHost.log_msg(cs)
+}
+
+/// The game folder inside the .app bundle resources:
+/// <bundle>/game (absolute path published by host.m; NO extra /game
+/// segment is added here, unlike Android's files_dir/game join).
+priv fn game_folder() -> str needs { IosHost } {
+    IosHost.game_dir().to_str() ?? ""
+}
+
+/// remember/recall folder: <Documents>/saves (host.m creates it at launch).
+priv fn saves_folder() -> str needs { IosHost } {
+    IosHost.saves_dir().to_str() ?? ""
+}
+
+/// The subset of project.json this host needs. `actions` stays a raw value
+/// (the CLI turns it into key bindings; v1 has no keys, touch only).
+@derive(std.Json)
+priv struct ProjectFile {
+    title: str = ""
+    width: u64 = 1280
+    height: u64 = 720
+    scene: str = "scenes/main.json"
+    theme: str = ""
+    actions: std.json.Value = .Null
+}
+
+/// Refusal shape, copied from pkg/systole/tick.blood / check.blood usage.
+priv fn refuse(code: str, at: str, message: str, hint: str) -> systole.Refusal {
+    systole.Refusal { code: code.clone(), at: at.clone(), message: message.clone(), hint: hint.clone() }
+}
+
+/// Reads a text file, or nothing when it can't be read (both Fs errors).
+priv fn read_file_opt(full: str) -> Option<str> needs { std.sys.Fs } {
+    let got: Option<str> = try std.sys.Fs.read_text(full.clone())
+    got
+}
+
+/// Reads one file of the extracted game, refusing like the CLI `read_text`.
+priv fn read_game(path: str) -> str needs { std.sys.Fs, IosHost } fails { systole.Refusal } {
+    let full = std.path.join(game_folder(), path)
+    match read_file_opt(full.clone()) {
+        .Some(text) => text
+        .None => fail refuse("no_file", path.clone(), "can't read `$path` from the game's folder on iOS", "")
+    }
+}
+
+/// Where a game keeps something under a name (copied from pkg/cli/files.blood save_file).
+priv fn save_file(saves: str, name: str) -> str fails { systole.Refusal } {
+    let fine = name != "" && name.len() <= 64
+    for c in std.bytes.of_str(name) { if !(std.text.is_ascii_lower(c) || std.text.is_ascii_upper(c) || std.text.is_ascii_digit(c) || c == '-' || c == '_') { fine = false } }
+    if !fine { fail refuse("bad_name", name.clone(), "nothing can be remembered as `$name`", "names have letters, digits, `-` and `_`") }
+    if saves == "" { "" } else { std.path.join(saves, "$name.json") }
+}
+
+/// remember semantics copied from pkg/cli/files.blood: atomic .saving+rename.
+priv fn remember_impl(saves: str, name: str, text: str) needs { std.sys.Fs } fails { systole.Refusal } {
+    let full = save_file(saves.clone(), name.clone())?
+    if full == "" { return }
+    let _made = try std.sys.Fs.make_dir_all(saves.clone())
+    let half = "$full.saving"
+    if (try std.sys.write_text(half.clone(), text.clone())) is .Err(_) { fail refuse("no_file", name.clone(), "can't write `$full`", "") }
+    if (try std.sys.Fs.rename(half.clone(), full.clone())) is .Err(_) { fail refuse("no_file", name.clone(), "can't write `$full`", "") }
+}
+
+/// recall semantics copied from pkg/cli/files.blood: missing -> "null".
+priv fn recall_impl(saves: str, name: str) -> str needs { std.sys.Fs } fails { systole.Refusal } {
+    let full = save_file(saves.clone(), name.clone())?
+    if full == "" || !(std.sys.Fs.exists(full.clone()) ?? false) { "null" } else { match read_file_opt(full.clone()) { .Some(text) => text, .None => fail refuse("no_file", name.clone(), "can't read `$full`", "") } }
+}
+
+/// The game's outside world on iOS: read scenes/data out of the bundled
+/// game folder (host's absolute game_dir, no extra /game segment),
+/// remember/recall under saves_dir, refuse writes.
+pub layer systole.Outside.Ios: systole.Outside needs { std.sys.Fs, IosHost, std.mem.Arena } {
+    fn reached(tick: u64) {}
+    fn read(path: str) -> str fails { systole.Refusal } { read_game(path.clone())? }
+    fn open(path: str) -> str fails { systole.Refusal } { read_game(path.clone())? }
+    fn save(path: str, text: str) fails { systole.Refusal } { fail refuse("read_only", path.clone(), "game files are read-only on iOS", "") }
+    fn remember(name: str, text: str) fails { systole.Refusal } { remember_impl(saves_folder(), name.clone(), text.clone())? }
+    fn recall(name: str) -> str fails { systole.Refusal } { recall_impl(saves_folder(), name.clone())? }
+    fn wish(what: str) { log_it("wish: $what") }
+}
+
+/// Everything one view needs. Linear parts are `Option`s so they can be
+/// taken out with `std.mem.replace` and closed in order (spike pattern).
+linear struct App {
+    instance: Option<bgpu.Instance>,
+    surface: Option<bgpu.Surface>,
+    adapter: Option<bgpu.Adapter>,
+    device: Option<bgpu.Device>,
+    config: Option<bgpu_types.SurfaceConfiguration>,
+    format: Option<bgpu_types.TextureFormat>,
+}
+
+/// Builds instance/surface/adapter/device/config, or `.None` after closing
+/// whatever was made, in reverse order (spike make_app + viewer device
+/// limits + srgb view formats).
+priv fn make_app(view: u64, width: u32, height: u32) -> Option<App> needs { bgpu.Gpu, std.Log, IosHost, std.mem.Arena } {
+    let instance = bgpu.Instance.new(bgpu_types.InstanceDescriptor { backends: bgpu_types.Backends.METAL, display: .Some(.UiKit), backend_options: bgpu_types.BackendOptions { metal: bgpu_types.MetalBackendOptions { msl_version: .Some(.Version3_1) } } })
+    log_it("make_app: instance")
+    let target = bgpu_core.WindowHandle { display: .Some(.UiKit), window: .UiKit { ui_view: view } }
+    let surface = try { instance.create_surface(target)? } catch { bgpu.Error { message, .. } => {
+        log_it("make_app: create_surface failed: $message")
+        instance.close()
+        return .None
+    } }
+    log_it("make_app: surface")
+    let adapter = try { instance.request_adapter(compatible_surface: .Some(surface))? } catch { bgpu.Error { message, .. } => {
+        log_it("make_app: request_adapter failed: $message")
+        surface.close()
+        instance.close()
+        return .None
+    } }
+    log_it("make_app: adapter")
+    let device = try { adapter.request_device(required_limits: bgpu_types.Limits.downlevel_defaults().using_resolution(adapter.limits()))? } catch { bgpu.Error { message, .. } => {
+        log_it("make_app: request_device failed: $message")
+        adapter.close()
+        surface.close()
+        instance.close()
+        return .None
+    } }
+    log_it("make_app: device")
+    let .Some(config) = surface.get_default_config(adapter, width, height) else {
+        log_it("make_app: no default config")
+        device.close()
+        adapter.close()
+        surface.close()
+        instance.close()
+        return .None
+    }
+    log_it("make_app: got default config")
+    let caps = surface.get_capabilities(adapter)
+    log_it("make_app: got capabilities")
+    if caps.present_modes.contains(.Fifo) { config.present_mode = .Fifo }
+    // Non-sRGB deviation carried over from Android (verified there): the
+    // viewer's srgb view-format pair traps surface.configure on the
+    // systole-arm64 emulator, and the painter's flat (non-sRGB) view
+    // traps create_view without it. Use the format's non-sRGB twin as
+    // the surface format instead: both painter targets then match.
+    // (On iOS/Metal this is the same sole-view-format deviation; colors
+    // display without sRGB conversion — cosmetic only.)
+    let format = config.format.remove_srgb_suffix()
+    config.format = format
+    config.view_formats = [format]
+    log_it("make_app: surface format ${format.name()}")
+    surface.configure(device, config)
+    log_it("make_app: configured width=$width height=$height")
+    .Some(App { instance: .Some(move instance), surface: .Some(move surface), adapter: .Some(move adapter), device: .Some(move device), config: .Some(move config), format: .Some(format) })
+}
+
+/// Closes the surface (if any) and drops config/format. Device survives.
+priv fn destroy_surface_app(mut app: App) -> i32 needs { bgpu.Gpu, std.Log } {
+    let taken = std.mem.replace(mut app.surface, .None)
+    let _old = std.mem.replace(mut app.config, .None)
+    let _old_format = std.mem.replace(mut app.format, .None)
+    match taken { .Some(s) => s.close(), .None => () }
+    0
+}
+
+priv fn put_instance(mut app: App, move value: bgpu.Instance) needs { bgpu.Gpu, std.Log } {
+    match std.mem.replace(mut app.instance, .Some(move value)) { .Some(old) => old.close(), .None => () }
+}
+
+priv fn put_surface(mut app: App, move value: bgpu.Surface) needs { bgpu.Gpu, std.Log } {
+    match std.mem.replace(mut app.surface, .Some(move value)) { .Some(old) => old.close(), .None => () }
+}
+
+priv fn put_adapter(mut app: App, move value: bgpu.Adapter) needs { bgpu.Gpu, std.Log } {
+    match std.mem.replace(mut app.adapter, .Some(move value)) { .Some(old) => old.close(), .None => () }
+}
+
+priv fn put_device(mut app: App, move value: bgpu.Device) needs { bgpu.Gpu, std.Log } {
+    match std.mem.replace(mut app.device, .Some(move value)) { .Some(old) => old.close(), .None => () }
+}
+
+/// The painter for the app's current surface format, or nothing when the
+/// device is gone. The old painter is simply dropped by the caller.
+priv fn fresh_painter(mut app: App, format: bgpu_types.TextureFormat) -> Option<systole_view.Painter> needs { bgpu.Gpu, std.Log, IosHost, std.mem.Arena } {
+    let taken = std.mem.replace(mut app.device, .None)
+    let .Some(device) = taken else { return .None }
+    log_it("fresh_painter: Painter.new start")
+    let painter = systole_view.Painter.new(device, format)
+    log_it("fresh_painter: Painter.new returned")
+    put_device(mut app, move device)
+    .Some(painter)
+}
+
+/// Rebuilds surface+config+configure on the existing device.
+/// Codes: 0 ok, -1 surface creation failed, -2 no usable config,
+/// -3 no instance/adapter/device (already destroyed), -4 bad arguments.
+priv fn attach_surface(mut app: App, view: u64, width: u32, height: u32) -> i32 needs { bgpu.Gpu, std.Log } {
+    if view == 0 || width == 0 || height == 0 { return -4 }
+    destroy_surface_app(mut app)
+    let instance_taken = std.mem.replace(mut app.instance, .None)
+    let .Some(instance) = instance_taken else { return -3 }
+    let target = bgpu_core.WindowHandle { display: .Some(.UiKit), window: .UiKit { ui_view: view } }
+    let surface = try { instance.create_surface(target)? } catch { _ => {
+        put_instance(mut app, move instance)
+        return -1
+    } }
+    put_instance(mut app, move instance)
+    let adapter_taken = std.mem.replace(mut app.adapter, .None)
+    let .Some(adapter) = adapter_taken else {
+        surface.close()
+        return -3
+    }
+    let .Some(config) = surface.get_default_config(adapter, width, height) else {
+        put_adapter(mut app, move adapter)
+        surface.close()
+        return -2
+    }
+    let caps = surface.get_capabilities(adapter)
+    if caps.present_modes.contains(.Fifo) { config.present_mode = .Fifo }
+    let format = config.format.remove_srgb_suffix()
+    config.format = format
+    config.view_formats = [format]
+    let device_taken = std.mem.replace(mut app.device, .None)
+    let .Some(device) = device_taken else {
+        put_adapter(mut app, move adapter)
+        surface.close()
+        return -3
+    }
+    surface.configure(device, config)
+    put_device(mut app, move device)
+    put_adapter(mut app, move adapter)
+    put_surface(mut app, move surface)
+    app.config = .Some(move config)
+    app.format = .Some(format)
+    0
+}
+
+/// Updates config size (min 1) and reconfigures.
+/// Codes: 0 ok, 1 deferred (no surface or no config yet), -1 no device.
+priv fn resize_app(mut app: App, width: u32, height: u32) -> i32 needs { bgpu.Gpu, std.Log } {
+    if app.surface is .None { return 1 }
+    if app.device is .None { return -1 }
+    let taken = std.mem.replace(mut app.config, .None)
+    let .Some(config) = taken else { return 1 }
+    config.width = std.num.max(width, 1)
+    config.height = std.num.max(height, 1)
+    let surface_taken = std.mem.replace(mut app.surface, .None)
+    let .Some(surface) = surface_taken else {
+        app.config = .Some(move config)
+        return 1
+    }
+    let device_taken = std.mem.replace(mut app.device, .None)
+    let .Some(device) = device_taken else {
+        put_surface(mut app, move surface)
+        app.config = .Some(move config)
+        return -1
+    }
+    surface.configure(device, config)
+    put_device(mut app, move device)
+    put_surface(mut app, move surface)
+    app.config = .Some(move config)
+    0
+}
+
+/// Closes surface, device, adapter, instance (in that order). Consumes the app.
+priv fn destroy_app(move app: App) -> i32 needs { bgpu.Gpu, std.Log } {
+    let App { instance, surface, adapter, device, config, format } = move app
+    let _config = config
+    let _format = format
+    match surface { .Some(s) => s.close(), .None => () }
+    match device { .Some(d) => d.close(), .None => () }
+    match adapter { .Some(a) => a.close(), .None => () }
+    match instance { .Some(i) => i.close(), .None => () }
+    0
+}
+
+/// One painted frame, adapted from pkg/cli/viewer.blood show_pictures.
+/// Codes: 0 presented, 1 retry (Timeout/Occluded), 2 reconfigure
+/// (Outdated/suboptimal), 3 recreate surface (Lost/Validation),
+/// -1 fatal (no surface/device).
+priv fn frame_paint(mut app: App, mut painter: systole_view.Painter, s: systole.Scenery, assets: Vec<str>, format: bgpu_types.TextureFormat, width: u32, height: u32, fresh: bool) -> i32 needs { bgpu.Gpu, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let surface_taken = std.mem.replace(mut app.surface, .None)
+    let .Some(surface) = surface_taken else { return -1 }
+    let device_taken = std.mem.replace(mut app.device, .None)
+    let .Some(device) = device_taken else {
+        put_surface(mut app, move surface)
+        return -1
+    }
+    for file in painter.wanted(s.clone()) { painter.add_picture(device, file.clone(), systole_view.picture_file(assets.clone(), file.clone())) }
+    for file in painter.wanted_fonts(s.clone()) { painter.add_font(file.clone(), systole_view.font_file(assets.clone(), file.clone())) }
+    for file in painter.wanted_models(s.clone()) { painter.add_model(device, file.clone(), systole_view.model_file(assets.clone(), file.clone())) }
+    if painter.wanted_light(s.clone()) is .Some(name) { painter.add_light(device, name.clone(), systole_view.light_file(assets.clone(), name.clone())) }
+    let frame = try { surface.get_current_texture(device)? } catch { why => {
+        put_device(mut app, move device)
+        put_surface(mut app, move surface)
+        if why is .Timeout | .Occluded { return 1 }
+        if why is .Lost | .Validation { return 3 }
+        return 2
+    } }
+    let on = device.create_view(frame.texture(), .{ format: .Some(format) })
+    let flat = device.create_view(frame.texture(), .{ format: .Some(format.remove_srgb_suffix()) })
+    if !fresh { painter.repeat() }
+    painter.paint(device, s, on, flat, width, height)
+    let suboptimal = frame.is_suboptimal()
+    frame.present(surface, device)
+    put_surface(mut app, move surface)
+    put_device(mut app, move device)
+    if suboptimal { return 2 }
+    0
+}
+
+/// Tick timing, copied from pkg/cli/host.blood: 60 ticks/sec, at most
+/// MOST_DUE ticks behind in one picture.
+const TICK_NS: u64 = 1000000000 / 60
+const MOST_DUE: u64 = 4
+
+/// Effective project size for a surface: the 1280x720 base grows in
+/// whichever dimension the surface grants (fixed width 1280 in
+/// portrait, fixed height 720 in landscape), so the picture fills
+/// the surface instead of letterboxing and the anchored HUD (left/top
+/// panel, bottom toolbar/nextbar) keeps its landscape geometry.
+priv fn eff_size(surf_w: u32, surf_h: u32, fb_w: u64, fb_h: u64) -> (u64, u64) {
+    if surf_w == 0 || surf_h == 0 { return (fb_w, fb_h) }
+    let aspect = surf_w.to_f64() / surf_h.to_f64()
+    if aspect >= 1280.0 / 720.0 {
+        (std.num.max(1u64, std.f64.round(720.0 * aspect).to_u64()), 720)
+    } else {
+        (1280, std.num.max(1u64, std.f64.round(1280.0 / aspect).to_u64()))
+    }
+}
+
+/// Waits for the first view, parses the project, loads the scene, then
+/// loops: view gone/changed -> destroy surface, release the pending
+/// layer, re-attach (recreating the painter if the format changed);
+/// size change -> reconfigure; paused -> sleep; else drain touch, run
+/// due ticks under Outside.Ios, rebuild the scenery when the world
+/// tick moved, and paint. Returns 0 on clean destroy; -1 fatal GPU init,
+/// -2 project parse/read failure, -3 scene load failure, attach codes
+/// -1..-4 from attach_surface.
+priv fn run_impl() -> i32 needs { bgpu.Gpu, std.Log, IosHost, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks, std.mem.Arena } {
+    log_it("run_impl start")
+    let dir = game_folder()
+    if dir == "" {
+        log_it("no game_dir from the ObjC host")
+        return -2
+    }
+    let project_text = match read_file_opt(std.path.join(dir.clone(), "project.json")) {
+        .Some(text) => text
+        .None => {
+            log_it("can't read project.json in $dir")
+            return -2
+        }
+    }
+    let proj = match try std.json.decode<ProjectFile>(project_text.clone()) {
+        .Ok(p) => p
+        .Err(b) => {
+            log_it("bad project.json: ${b.format()}")
+            return -2
+        }
+    }
+    let proj_w: u64 = if proj.width == 0 { 1280 } else { proj.width }
+    let proj_h: u64 = if proj.height == 0 { 720 } else { proj.height }
+    let scene_path = if proj.scene == "" { "scenes/main.json" } else { proj.scene.clone() }
+    let theme = systole.theme_named(proj.theme.clone())
+    log_it("project ${proj_w}x${proj_h} scene=$scene_path theme=${proj.theme.clone()}")
+
+    while IosHost.view_ptr() == 0 {
+        if IosHost.destroyed() != 0 { return 0 }
+        IosHost.sleep_ms(16)
+    }
+    if IosHost.destroyed() != 0 { return 0 }
+    let .Some(app) = make_app(IosHost.view_ptr(), std.num.max(IosHost.width(), 1), std.num.max(IosHost.height(), 1)) else { return -1 }
+    let .Some(first_format) = app.format else {
+        destroy_app(move app)
+        return -1
+    }
+    let .Some(painter) = fresh_painter(mut app, first_format) else {
+        destroy_app(move app)
+        return -1
+    }
+    let last_format = first_format
+
+    // Scene + assets, mirroring serve.blood Running: theme fonts for
+    // graphite come from the embedded theme fonts (systole_view.theme_font),
+    // as Project.font_info builds them on the desktop.
+    let scene_text = match read_file_opt(std.path.join(dir.clone(), scene_path.clone())) {
+        .Some(text) => text
+        .None => {
+            log_it("can't read scene $scene_path in $dir")
+            destroy_app(move app)
+            return -3
+        }
+    }
+    let world = match try systole.load<permaculture.Parts>(scene_text.clone()) {
+        .Ok(w) => w
+        .Err(why) => {
+            log_it("scene load failed: ${why.message.clone()}")
+            destroy_app(move app)
+            return -3
+        }
+    }
+    world.models = []
+    world.sounds = []
+    world.theme = theme
+    let fonts: Vec<systole.FontInfo> = []
+    for (name, file) in theme.fonts() {
+        if systole_view.theme_font(file.clone()) is .Some(b) {
+            match try systole_type.Font.open(move b) {
+                .Ok(f) => fonts.push(systole_view.font_info(name.clone(), [file.clone()], [move f])),
+                .Err(_) => log_it("embedded theme font $file won't open"),
+            }
+        }
+    }
+    world.fonts = fonts.clone()
+    log_it("world loaded: ${world.entities.len()} entities, ${fonts.len()} fonts")
+    let assets: Vec<str> = [std.path.join(dir.clone(), "assets")]
+
+    let last_view = IosHost.view_ptr()
+    let last_width = std.num.max(IosHost.width(), 1)
+    let last_height = std.num.max(IosHost.height(), 1)
+    let eff_w = proj_w
+    let eff_h = proj_h
+    let game_log: Vec<systole.LogLine> = []
+    let cache: Option<systole.Scenery> = .None
+    let cache_tick: u64 = 0
+    let trouble: str = ""
+    let watched: u64 = 0
+    let owed: u64 = 0
+    let last_px: f64 = 0.0
+    let last_py: f64 = 0.0
+    while true {
+        if IosHost.destroyed() != 0 { break }
+        let win = IosHost.view_ptr()
+        if win == 0 {
+            destroy_surface_app(mut app)
+            IosHost.release_pending_layer()
+            while IosHost.view_ptr() == 0 {
+                if IosHost.destroyed() != 0 {
+                    destroy_app(move app)
+                    IosHost.release_pending_layer()
+                    return 0
+                }
+                IosHost.sleep_ms(16)
+            }
+            let new_width = std.num.max(IosHost.width(), 1)
+            let new_height = std.num.max(IosHost.height(), 1)
+            let rc = attach_surface(mut app, IosHost.view_ptr(), new_width, new_height)
+            if rc != 0 {
+                destroy_app(move app)
+                return rc
+            }
+            last_view = IosHost.view_ptr()
+            last_width = new_width
+            last_height = new_height
+            if app.format is .Some(f) {
+                if f != last_format {
+                    last_format = f
+                    let .Some(new_painter) = fresh_painter(mut app, f) else {
+                        destroy_app(move app)
+                        return -1
+                    }
+                    painter = move new_painter
+                    cache = .None
+                }
+            }
+            continue
+        }
+        if win != last_view {
+            destroy_surface_app(mut app)
+            IosHost.release_pending_layer()
+            let new_width = std.num.max(IosHost.width(), 1)
+            let new_height = std.num.max(IosHost.height(), 1)
+            let rc = attach_surface(mut app, win, new_width, new_height)
+            if rc != 0 {
+                destroy_app(move app)
+                return rc
+            }
+            last_view = win
+            last_width = new_width
+            last_height = new_height
+            if app.format is .Some(f) {
+                if f != last_format {
+                    last_format = f
+                    let .Some(new_painter) = fresh_painter(mut app, f) else {
+                        destroy_app(move app)
+                        return -1
+                    }
+                    painter = move new_painter
+                    cache = .None
+                }
+            }
+            continue
+        }
+        let cur_width = std.num.max(IosHost.width(), 1)
+        let cur_height = std.num.max(IosHost.height(), 1)
+        if cur_width != last_width || cur_height != last_height {
+            let rc = resize_app(mut app, cur_width, cur_height)
+            if rc == 0 {
+                last_width = cur_width
+                last_height = cur_height
+            }
+        }
+        let (want_w, want_h) = eff_size(last_width, last_height, proj_w, proj_h)
+        if want_w != eff_w || want_h != eff_h {
+            eff_w = want_w
+            eff_h = want_h
+            cache = .None
+        }
+        if IosHost.resumed() == 0 {
+            watched = std.sys.Clock.now()
+            IosHost.sleep_ms(16)
+            continue
+        }
+
+        // Drain the touch queue before ticks, converting surface pixels
+        // to project pixels with the same fit math as the CLI viewer.
+        let (left, top, fit_w, fit_h) = systole_view.fit(eff_w.to_f64(), eff_h.to_f64(), last_width.to_f64(), last_height.to_f64())
+        while IosHost.touch_count() > 0 {
+            let kind = IosHost.touch_kind()
+            let sx = std.f32.from_bits(IosHost.touch_x_bits()).to_f64()
+            let sy = std.f32.from_bits(IosHost.touch_y_bits()).to_f64()
+            let px = (sx - left) * eff_w.to_f64() / fit_w
+            let py = (sy - top) * eff_h.to_f64() / fit_h
+            if kind == 0 {
+                world.point(px, py, true, false, false, 0.0)
+                last_px = px
+                last_py = py
+            } else if kind == 1 {
+                world.point(px, py, false, false, false, 0.0)
+                last_px = px
+                last_py = py
+            } else if kind == 2 {
+                world.point(px, py, false, true, false, 0.0)
+                last_px = px
+                last_py = py
+            } else if kind == 3 {
+                let scroll_px = std.f32.from_bits(IosHost.touch_scroll_bits()).to_f64() * eff_w.to_f64() / fit_w
+                world.point(last_px, last_py, false, false, false, scroll_px)
+            }
+            let _popped = IosHost.touch_pop()
+        }
+
+        // Due ticks, capped like Host.catch_up in pkg/cli/host.blood.
+        let now = std.sys.Clock.now()
+        let passed: u64 = if watched == 0 { 0 } else { now - watched }
+        watched = now
+        owed = std.num.min(owed + passed, MOST_DUE * TICK_NS)
+        let due = owed / TICK_NS
+        owed -= due * TICK_NS
+        if due > 0 && trouble == "" {
+            provide { systole.Outside.Ios } {
+                for _i in 0..due {
+                    match try systole.advance(mut world, mut game_log, eff_w, eff_h, permaculture.tick) {
+                        .Ok(_) => {}
+                        .Err(why) => {
+                            trouble = why.message.clone()
+                            log_it("advance refused at tick ${world.tick}: ${why.message.clone()}")
+                            break
+                        }
+                    }
+                }
+            }
+            for line in game_log.clone() { log_it("game[${line.tick}]: ${line.text.clone()}") }
+            game_log = []
+        }
+
+        // Scenery: the trouble picture, else a rebuild when ticks moved.
+        let scene_now: Option<systole.Scenery> = cache.clone()
+        let fresh = false
+        if trouble != "" {
+            scene_now = .Some(systole.message_picture(trouble.clone(), eff_w, eff_h))
+            fresh = true
+        } else if cache is .None || cache_tick != world.tick {
+            match try world.scenery(eff_w, eff_h, painter.known(), { _w, _d => () }) {
+                .Ok(s) => {
+                    cache = .Some(s.clone())
+                    cache_tick = world.tick
+                    scene_now = .Some(s)
+                    fresh = true
+                }
+                .Err(why) => {
+                    trouble = why.message.clone()
+                    log_it("scenery refused: ${why.message.clone()}")
+                    scene_now = .Some(systole.message_picture(trouble.clone(), eff_w, eff_h))
+                    fresh = true
+                }
+            }
+        }
+        let .Some(s) = scene_now else {
+            IosHost.sleep_ms(1)
+            continue
+        }
+        let rc = frame_paint(mut app, mut painter, s, assets.clone(), last_format, last_width, last_height, fresh)
+        if rc == 1 {
+            IosHost.sleep_ms(1)
+            continue
+        }
+        if rc == 2 {
+            // Outdated/suboptimal: reconfigure at the same size.
+            let _rc = resize_app(mut app, last_width, last_height)
+            continue
+        }
+        if rc == 3 {
+            // Lost/Validation: recreate the surface (same view when it lives).
+            destroy_surface_app(mut app)
+            IosHost.release_pending_layer()
+            if IosHost.view_ptr() == 0 { continue }
+            let arc = attach_surface(mut app, IosHost.view_ptr(), last_width, last_height)
+            if arc != 0 {
+                destroy_app(move app)
+                return arc
+            }
+            last_view = IosHost.view_ptr()
+            if app.format is .Some(f) {
+                if f != last_format {
+                    last_format = f
+                    let .Some(new_painter) = fresh_painter(mut app, f) else {
+                        destroy_app(move app)
+                        return -1
+                    }
+                    painter = move new_painter
+                    cache = .None
+                }
+            }
+            continue
+        }
+        if rc < 0 {
+            destroy_app(move app)
+            return rc
+        }
+    }
+    // Painter is dropped here, before the device closes inside destroy_app.
+    destroy_app(move app)
+    IosHost.release_pending_layer()
+    0
+}
+
+@export("permaculture_ios_run") pub fn run() -> i32 {
+    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null, std.tasks.PoolTasks, IosHost, std.mem.Arena, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } { run_impl() } }
+}

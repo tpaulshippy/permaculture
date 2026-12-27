@@ -1,0 +1,11 @@
+Package {
+    name: "permaculture"
+    src: "src"
+    entry: "permaculture.main"
+    toolchain: "0.0.23"
+    caps: [.Stdio]
+    // Fork (tpaulshippy/systole@android): Systole 0.2.0 + bgpu Android/iOS
+    // patches + World.sight_now() for dynamic-size hosts. Re-pin to upstream
+    // once those land there.
+    deps: [Dep { name: "systole", source: .Git { url: "https://github.com/tpaulshippy/systole.git", tag: "v0.2.0-android.1", path: "systole/pkg/systole" }, caps: [.Stdio] }]
+}

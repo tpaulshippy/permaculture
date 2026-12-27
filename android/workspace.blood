@@ -1,0 +1,12 @@
+/// Local dev workspace: resolves deps to the sibling game package and the
+/// local Systole fork (~/Dev/systole, branch android). Lives only under
+/// android/ so the game repo root build (package.lock git dep) is untouched.
+/// Blood requires member package paths to be real directories inside the
+/// checkout, and a load reads only a package's own regular files, so
+/// `gamepkg/` and `vendor/systole/{pkg,bgpu}/` are byte copies of the
+/// sibling checkouts (refresh commands in README "Workspace setup";
+/// both are gitignored snapshots, not edits of the originals).
+Workspace {
+    members: [".", "gamepkg", "vendor/systole/pkg/*", "vendor/systole/bgpu/*"]
+    toolchain: "0.0.23"
+}
