@@ -46,7 +46,7 @@ def main():
     ap.add_argument("--session", default="demo")
     args = ap.parse_args()
     SESSION = args.session
-    out = args.out
+    out = os.path.abspath(args.out)
     os.makedirs(out, exist_ok=True)
     import subprocess
     subprocess.run(["systole", "stop", "--session", SESSION], cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))), capture_output=True)

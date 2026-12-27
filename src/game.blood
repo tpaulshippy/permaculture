@@ -222,7 +222,7 @@ fn advance_month(mut w: systole.World<Parts>, mut s: Sim) {
     if delivered < 0.0 { delivered = 0.0 }
     s.money += yield_usd - upkeep_usd
     s.mh += 160.0 * s.houses.to_f64() - upkeep_mh
-    s.water = std.f64.round(std.f64.clamp(s.water + capture - delivered, 0.0, 10000.0))
+    s.water = std.f64.clamp(s.water + capture - delivered, 0.0, 10000.0)
     s.month_index = mi + 1
     s.summary_str = "Month ${mi + 1}: rain ${fmt1(rain_mm)} mm, upkeep $$${fmt0(upkeep_usd)}, pump +${fmt0(delivered)} / use -${fmt0(demand)} gal."
 }

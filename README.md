@@ -46,8 +46,9 @@ extra mesquite outrun the well and trip the red irrigation-shortfall warning.
    drinks 250 gal/mo and pays $12/mo from month 12. Rainfall follows the real
    Tucson typical year (monsoon Jul–Sep, dry Apr–Jun); wind is display-only.
 7. **Read the bars:** money / water-table % / manhours update every month,
-   plus a monthly summary line. Red banners (dry well, empty table, negative
-   money) warn but don't stop you — there is no game over.
+   plus a monthly summary line. Red banners warn but don't stop you — there
+   is no game over. The warnings are `Money negative`, `Manhours negative`,
+   `Irrigation shortfall … gal`, and `Water table depleted`.
 
 ## Repo map
 
@@ -79,7 +80,7 @@ systole export .                   # self-contained app in dist/ (same OS)
 - **Same game math.** Costs, placement rules, the Q13 gate, the monthly sim
   formulas, warnings and rainfall are unchanged; `tools/verify.py` pins the
   Godot demo's end-of-January numbers ($2965 / 5911 gal / 107 mh) and the
-  March shortfall (5070 gal at 25 trees).
+  post-March shortfall warning (5070 gal at 25 trees).
 - **Terrain is generated, not meshed.** Systole has no custom-mesh component,
   so each of the 400 cells is a cube column whose top sits at the cell height,
   tinted by height/moisture exactly as the Godot mesh was. Height shaping, D8

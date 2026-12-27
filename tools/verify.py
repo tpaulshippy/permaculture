@@ -43,6 +43,13 @@ def expect(cond, session, label):
     print(f"{status} {label}  [{cond}] {r.stdout.strip()[:160]}")
     if r.returncode != 0:
         FAILURES.append(label)
+        raise SystemExit(1)
+
+
+def require(cond, label):
+    print(("PASS " if cond else "FAIL ") + label)
+    if not cond:
+        raise SystemExit(1)
 
 
 def get(path, session):
@@ -85,6 +92,24 @@ def plant_mesquite(cell, session):
     raise SystemExit(f"could not plant mesquite on tile-{cell}")
 
 
+def place_structure(cell, structure_id, session):
+    """Click a cell until its structure slot holds the expected item. Points
+    near the top of the tile's frame box aim at its top face (a front tile can
+    shadow the box centre). Fail fast if the counter rises without the target
+    cell filling - the item landed on a neighbour and this session can no
+    longer prove the requested cell's rules."""
+    counter = {"house": "match.sim.houses", "well_l1": "match.sim.wells",
+               "ditch_berm": "match.sim.ditches"}[structure_id]
+    before = get(counter, session)
+    for fx, fy in [(0.5, 0.18), (0.35, 0.25), (0.65, 0.25), (0.5, 0.5), (0.3, 0.4), (0.7, 0.4)]:
+        click_cell(cell, session, fx, fy)
+        if get(f"tile-{cell}.tile.structure", session) == structure_id:
+            return
+        if get(counter, session) > before:
+            raise SystemExit(f"{structure_id} landed on a neighbour of tile-{cell}, not the target cell")
+    raise SystemExit(f"could not place {structure_id} on tile-{cell}")
+
+
 def tool(action, session):
     systole("input", action, session=session)
     systole("step", "1", session=session)
@@ -96,6 +121,8 @@ def main():
     ap.add_argument("--shots", default="")
     ap.add_argument("--keep", action="store_true")
     args = ap.parse_args()
+    if args.shots:
+        args.shots = os.path.abspath(args.shots)
     s = args.session
     subprocess.run(["systole", "stop", "--session", s], cwd=ROOT,
                    capture_output=True, text=True)
@@ -126,7 +153,7 @@ def main():
         expect("match.sim.wells == 0", s, "well rejected on dry cell")
         status = get("match.sim.status_str", s)
         print("  status:", status)
-        assert "Cannot place" in status
+        require("Cannot place" in status, "rejection status explains itself")
 
         wet = nearest(tmap, lambda t: t["moisture"] > 0.75)
         tool("tool1", s)  # house
@@ -135,7 +162,7 @@ def main():
 
         # Valid placements near the centre, house -> well -> ditch -> mesquite.
         house = nearest(tmap, lambda t: t["slope"] <= 0.9 and t["moisture"] <= 0.75)
-        click_cell(house, s)
+        place_structure(house, "house", s)
         expect("match.sim.houses == 1", s, "house placed")
         expect("match.sim.money == 6000", s, "house charged $4000")
         expect("match.sim.mh == 0", s, "house charged 40 mh")
@@ -147,13 +174,13 @@ def main():
         used = {house}
         well = nearest(tmap, lambda t: t["moisture"] >= 0.45, used)
         tool("tool2", s)
-        click_cell(well, s)
+        place_structure(well, "well_l1", s)
         expect("match.sim.wells == 1", s, "well placed")
 
         ditch = nearest(tmap, lambda t: 0.15 <= t["slope"] <= 1.2 and t["moisture"] <= 0.6,
                         used | {well})
         tool("tool3", s)
-        click_cell(ditch, s)
+        place_structure(ditch, "ditch_berm", s)
         expect("match.sim.ditches == 1", s, "ditch placed")
 
         mesq = nearest(tmap, lambda t: True, used | {well, ditch})
@@ -175,10 +202,11 @@ def main():
         expect("match.sim.mh == 107", s, "Jan manhours 107 (Godot parity)")
         water = get("match.sim.water", s)
         print(f"  water after Jan: {water} gal (Godot parity ~= 5911)")
-        assert 5909 < water < 5913, water
+        require(5909 < water < 5913, f"water after Jan ~= 5911 gal (got {water})")
         summary = get("match.sim.summary_str", s)
         print("  summary:", summary)
-        assert summary.startswith("Month 1: rain 21.3 mm, upkeep $95")
+        require(summary.startswith("Month 1: rain 21.3 mm, upkeep $95"),
+                "summary line describes January")
         if args.shots:
             systole("shot", os.path.join(args.shots, "after_month1.png"), session=s)
 
@@ -197,8 +225,8 @@ def main():
         expect("match.sim.month_index == 3", s, "advanced through Feb and Mar")
         warning = get("match.sim.warning_str", s)
         print("  warning:", warning)
-        assert "Irrigation shortfall" in warning and "no game over" in warning
-        print("PASS over-planting trips the advisory warning, game continues")
+        require("Irrigation shortfall" in warning and "no game over" in warning,
+                "over-planting trips the advisory warning, game continues")
         if args.shots:
             systole("shot", os.path.join(args.shots, "warned.png"), session=s)
     finally:

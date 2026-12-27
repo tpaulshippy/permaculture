@@ -218,10 +218,11 @@ def main():
         for x in range(W):
             i = idx(x, y)
             h = heights[i]
+            # Column anchored on the desert floor (y=-6): top at h, bottom -6.
             entities.append({
                 "id": "tile-%d" % i, "tags": ["tile"],
-                "transform": {"pos": {"x": (x - 9.5) * CELL, "y": h - 2.0, "z": (y - 9.5) * CELL}},
-                "mesh": {"shape": "cube", "size": {"x": 2.04, "y": 4.0, "z": 2.04},
+                "transform": {"pos": {"x": (x - 9.5) * CELL, "y": (h - 6.0) / 2.0, "z": (y - 9.5) * CELL}},
+                "mesh": {"shape": "cube", "size": {"x": 2.04, "y": h + 6.0, "z": 2.04},
                          "color": tile_color(h, hmin, hmax, moisture[i])},
                 "tile": {"cell": i, "col": x, "row": y,
                          "height": round(h, 4), "moisture": round(moisture[i], 4),
